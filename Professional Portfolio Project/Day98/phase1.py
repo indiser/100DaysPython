@@ -1,4 +1,4 @@
-from curl_cffi import requests
+import requests
 import json
 import random
 import os
@@ -10,7 +10,6 @@ from llm_router import chat_fast, chat_strong
 from datetime import datetime
 import ctypes
 import time
-from requests.exceptions import RequestException
 load_dotenv()
 
 def prevent_sleep():
@@ -25,9 +24,8 @@ script_dir=os.path.dirname(os.path.abspath(__file__))
 file_path=os.path.join(script_dir,"scripts.json")
 database = []
 existing_ids = set()
+SUBREDDIT_PATH = os.path.join(script_dir,"subreddits.txt")
 
-with open("cookies.json", "r", encoding="utf-8") as filp:
-    raw_cookies = json.load(filp)
 
 if os.path.exists(file_path):
     with open(file_path, "r", encoding="UTF-8") as filp:
@@ -39,67 +37,22 @@ if os.path.exists(file_path):
             print("WARNING: Database corrupted. Starting fresh.")
 
 
-LIMIT = 1000
+LIMIT = 100
 # 1. Define your fallback hierarchy
-SUBREDDITS = [
-    "AmItheAsshole",
-    "AITAH",               # The uncensored alternative to AITA
-    "TrueOffMyChest",
-    "confessions",
-    "confession",
-    "tifu",
-    "pettyrevenge",        # High-satisfaction payoff stories
-    "entitledparents",     # Massive engagement and rage-bait
-    "MaliciousCompliance", # Clever revenge stories
-    "EntitledPeople",
-    "relationships",
-    "relationship_advice",
-    "Vent",
-    "stories",
-    "moraldilemmas",
-    "EntitledPeople",
-    "self",
-    "PointlessStories",
-    "TwoHotTakes",
-    "dating",
-    "offmychest",
-    "UnsentLetters",
-    "SeriousConversation",
-    "Adulting",
-    "lonely",
-    "BreakUps",
-    "TalesFromTheFrontDesk",
-    "legaladvice",
-    "RBI",
-    "UnresolvedMysteries",
-    "Glitch_in_the_Matrix",
-    "raisedbynarcissists",
-    "dadjokes",
-    "Jokes"
-]
+with open(SUBREDDIT_PATH, "r", encoding="utf-8") as filp:
+    SUBREDDITS = [link.strip() for link in filp if link.strip()]
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/json",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Sec-Ch-Ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-}
 
-COOKIES = {cookie['name'] : cookie['value'] for cookie in raw_cookies}
 
-session = requests.Session(impersonate="chrome120")
-session.cookies.update(COOKIES)
-session.headers.update(HEADERS)
 
 def sanitize_text(raw_text: str) -> str:
     text=html.unescape(raw_text)
     # 1. Strip rogue URLs first
-    text = re.sub(r'http\S+', '', raw_text)
+    text = re.sub(r'http\S+', '', text)
     text = re.sub(r'\b[ru]/[A-Za-z0-9_-]+\b', '', text)
     text = re.sub(r'(?i)\bTL;?DR\b.*', '', text, flags=re.DOTALL)
     text = re.sub(r'(?i)\bEdit:? ?\d?\b.*', '', text, flags=re.DOTALL)
+    text = re.sub(r'(?im)^\s*(edit|update):?\s*\d?.*', '', text, flags=re.DOTALL)
     text = re.sub(r'(?i)\bUpdate:? ?\d?\b.*', '', text, flags=re.DOTALL)
     text = re.sub(r'[*_~•▪●\t]', ' ', text)
     text = re.sub(r' +', ' ', text).strip()
@@ -261,26 +214,57 @@ def generate_viral_hook(title: str, story_text: str) -> str:
     except Exception as e:
         print(f"LLM Hook Generation Failed: {e}. Defaulting to original title.")
         return title
-    
+
+ARCTIC = "https://arctic-shift.photon-reddit.com"
+RETRIES = 5
+RETRY_WAIT_S = 30
+
+def arctic_get(params: dict) -> list:
+    """GET posts page. Retry any failure, 5 x 30s."""
+    last_error = None
+    for attempt in range(RETRIES + 1):
+        try:
+            r = requests.get(f"{ARCTIC}/api/posts/search", params=params, timeout=15)
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+            data = r.json().get("data")
+            if not isinstance(data, list):
+                raise RuntimeError("Invalid 'data' in response")
+            return data
+        except Exception as e:
+            last_error = e
+            if attempt < RETRIES:
+                print(f"Arctic attempt {attempt + 1}/{RETRIES + 1} failed: {e}")
+                print(f"Retry in {RETRY_WAIT_S}s...")
+                time.sleep(RETRY_WAIT_S)
+    raise RuntimeError(f"Arctic gave up after {RETRIES + 1} attempts: {last_error}")
+
+def fetch_new_posts(subreddit_name: str) -> list:
+    """Newest posts first. Loop in fetch_brainrot_story picks first unseen viable."""
+    data = arctic_get({"subreddit": subreddit_name, "limit": 100, "sort": "desc"})
+    return [{
+        "id": p["id"],
+        "title": p.get("title", ""),
+        "selftext": p.get("selftext") or "",
+        "url": f"https://www.reddit.com{p.get('permalink', '')}",
+    } for p in data]
+
 def fetch_brainrot_story(subreddit_name: str, existing_ids:set ) -> dict:
     try:
-        api_url = f"https://www.reddit.com/r/{subreddit_name}/top.json?t=day&limit={LIMIT}"
-        time.sleep(5);
-        response = session.get(url= api_url)
-        response.raise_for_status()
-        data = response.json()
+        time.sleep(5)
+        posts = fetch_new_posts(subreddit_name)
     except requests.exceptions.HTTPError as e:
         print(f"HTTP Error on {subreddit_name}: {e}")
         raise RuntimeError(f"HTTP Error: {e}")
-    except RequestException as e:
+    except requests.exceptions.RequestException as e:
         print(f"Network drop on {subreddit_name}: {e}")
         raise RuntimeError(f"Network Error: {e}")
 
-    for child in data['data']['children']:
-        id = child['data']['id']
-        original_story = child['data']['selftext']
-        original_title = child['data']['title']
-        url = child['data']['url']
+    for post in posts:
+        id = post["id"]
+        original_story = post["selftext"]
+        original_title = post["title"]
+        url = post["url"]
         words = original_story.split()
         story=sanitize_text(original_story)
         title=sanitize_text(original_title)
@@ -358,5 +342,3 @@ def load_from_local_database() -> dict:
             return {"id": item["id"], "title": item["title"], "story": item["story"]}
             
     raise ValueError("FATAL: Backlog is completely empty.")
-
-
