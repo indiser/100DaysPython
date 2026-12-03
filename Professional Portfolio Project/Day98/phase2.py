@@ -2,6 +2,16 @@ import asyncio
 import edge_tts
 import random
 import json
+import ctypes
+import os
+
+def prevent_sleep():
+    if os.name == 'nt':
+        try:
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+        except: pass
+
+prevent_sleep()
 
 WOMAN_VOICE_LIST=[
     "en-US-JennyNeural",
@@ -19,7 +29,8 @@ async def generate_audio_and_subs(text: str, output_audio_path: str, output_json
     print(f"COMMENCING AUDIO GENERATION (Voice Profile: {gender})...")
     
     voice_model = random.choice(WOMAN_VOICE_LIST) if gender == "F" else "en-US-ChristopherNeural"
-    communicate = edge_tts.Communicate(text, voice_model)
+    # communicate = edge_tts.Communicate(text, voice_model)
+    communicate = edge_tts.Communicate(text, voice_model, boundary="WordBoundary")
     
     word_boundaries = []
     sentence_fallback = []
