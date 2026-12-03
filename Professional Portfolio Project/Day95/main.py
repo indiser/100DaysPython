@@ -1,11 +1,16 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 import re
-from bs4 import BeautifulSoup
 from datetime import datetime
 import json
 from curl_cffi.requests import AsyncSession
 from contextlib import asynccontextmanager
 import itertools
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from fastapi.responses import FileResponse
+
+limiter = Limiter(key_func=get_remote_address)
 
 session = AsyncSession(impersonate="chrome")
 
@@ -15,6 +20,9 @@ async def lifespan(app: FastAPI):
     await session.close()
 
 app=FastAPI(lifespan=lifespan)
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 async def getManga(id: int):
     nhentai_url = f"https://nhentai.net/g/{id}/"
@@ -52,6 +60,17 @@ async def getManga(id: int):
         svelte_wrapper = json.loads(raw_script_content)
         gallery_data = json.loads(svelte_wrapper.get('body', '{}'))
 
+        # Debug lines
+        # print(re.findall(r'data-url="([^"]+)"', response.text))
+        # print("related-container" in response.text)
+        # print(list(gallery_data.keys()))
+        # rel = gallery_data.get('related')
+        # print(type(rel), len(rel) if rel else 0)
+        # print(json.dumps(rel[:1] if isinstance(rel, list) else rel, indent=4))
+        # print(repr(gallery_data.get('suggestions'))[:500])
+        # print(repr(gallery_data.get('cover'))[:300])
+        # print(repr(gallery_data.get('title'))[:300])
+
         media_id = gallery_data.get('media_id')
         pages = gallery_data.get('pages', [])
         page_urls = []
@@ -80,58 +99,50 @@ async def getManga(id: int):
             'media_id': media_id,
             'page_urls': page_urls
         }
-        
-        # 5. DOM Extraction for Recommendations
-        soup = BeautifulSoup(response.text, 'html.parser')
-        recommendations = []
-        related_container = soup.find('div', id='related-container')
 
-        if related_container:
-            galleries = related_container.find_all('div', class_='gallery')
-            for gallery in galleries:
-                link_tag = gallery.find('a', class_='cover')
-                if not link_tag:
-                    continue
-                    
-                href = link_tag.get('href', '')
-                rec_id = href.strip('/').split('/')[-1] 
-                
-                caption_tag = gallery.find('div', class_='caption')
-                rec_title = caption_tag.text.strip() if caption_tag else "Unknown Title"
-                
-                img_tag = gallery.find('img')
-                thumbnail_url = None
-                if img_tag:
-                    thumbnail_url = img_tag.get('data-src') or img_tag.get('src')
-                    if thumbnail_url and thumbnail_url.startswith('//'):
-                        thumbnail_url = f"https:{thumbnail_url}"
-                
-                if rec_id.isdigit():
-                    recommendations.append({
-                        'id': int(rec_id),
-                        'title': rec_title,
-                        'thumbnail_image': thumbnail_url
-                    })
+        # 5. Extract the recommendations
+        thumb_pool = itertools.cycle(thumb_servers)
 
-        data_payload['recommendations'] = recommendations
+        def build_rec(g):
+            if not isinstance(g, dict):
+                return None
+            path = g.get('thumbnail')
+            return {
+                'id': g.get('id'),
+                'title': g.get('english_title'),
+                'japanese_title': g.get('japanese_title'),
+                'num_pages': g.get('num_pages'),
+                'favorites': g.get('num_favorites', 0),
+                'thumbnail_image': f"{next(thumb_pool)}/{path}" if path else None,
+            }
 
-        cover_div = soup.find('div', id='cover')
-        if cover_div:
-            cover_img = cover_div.find('img')
-            if cover_img and 'src' in cover_img.attrs:
-                data_payload['cover_image'] = cover_img.get('data-src') or cover_img.get('src')
+        def build_list(items):
+            return [r for r in (build_rec(g) for g in (items or [])) if r]
+
+        data_payload['recommendations'] = build_list(gallery_data.get('related'))
+
+
+        # 6. Get the cover image
+        cover = gallery_data.get('cover')
+        cover_path = cover.get('path') if isinstance(cover, dict) else cover
+        data_payload['cover_image'] = f"{next(thumb_pool)}/{cover_path}" if cover_path else None
 
         return data_payload
     
     except Exception as e:
         return {"Error": str(e)}
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return FileResponse("favicon.ico")
 
 @app.get("/")
-async def home():
+@limiter.limit("3/second")
+async def home(request: Request):
     return  {"Message":"Go To The EndPoint Moron /manga_id=id_number or /docs for swagger fastapi documentation"}
 
 
 @app.get("/manga_id={manga_id}")
-async def getData(manga_id:int):
+@limiter.limit("3/second")
+async def getData(request: Request, manga_id:int):
     return await getManga(manga_id)
